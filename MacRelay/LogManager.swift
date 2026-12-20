@@ -1,46 +1,69 @@
 import AppKit
 import Foundation
+import MacRelayCore
+import CryptoKit
 
-final class LogManager {
+final class LogManager: @unchecked Sendable {
+    private let queue = DispatchQueue(label: "no.varion.MacRelay.logs", qos: .utility)
+    func flush() { queue.sync {} }
+
+    func delete(_ id: UUID) throws {
+        try queue.sync {
+            let folder = root.appendingPathComponent(id.uuidString)
+            if fileManager.fileExists(atPath: folder.path) { try fileManager.removeItem(at: folder) }
+        }
+    }
     private let fileManager = FileManager.default
+    private let root: URL
+    init(root: URL = URL.applicationSupportDirectory.appendingPathComponent("MacRelay/ProfileLogs")) {
+        self.root = root
+    }
+    private static let day: DateFormatter = formatter("yyyy-MM-dd")
+    private static let time: DateFormatter = formatter("HH:mm:ss.SSS")
+    private static func formatter(_ pattern: String) -> DateFormatter {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = pattern
+        return formatter
+    }
 
-    func append(_ message: ChatMessage, serverName: String, conversationName: String) {
-        guard let url = logURL(
-            serverName: serverName,
-            conversationName: conversationName,
-            date: message.timestamp,
-            createDirectories: true
-        ) else { return }
-        let line = format(message) + "\n"
-        guard let data = line.data(using: .utf8) else { return }
-
-        if fileManager.fileExists(atPath: url.path), let handle = try? FileHandle(forWritingTo: url) {
+    func append(_ message: ChatMessage, serverName: String, conversationName: String,
+                failed: @escaping @Sendable () -> Void = {}) {
+        queue.async {
             do {
+                guard let url = self.logURL(serverName: serverName, conversationName: conversationName,
+                                            date: message.timestamp, createDirectories: true) else {
+                    throw CocoaError(.fileWriteInvalidFileName)
+                }
+                let data = Data((self.format(message) + "\n").utf8)
+                if !self.fileManager.fileExists(atPath: url.path) {
+                    guard self.fileManager.createFile(atPath: url.path, contents: data, attributes: [.posixPermissions: 0o600])
+                    else { throw CocoaError(.fileWriteUnknown) }
+                    return
+                }
+                let handle = try FileHandle(forWritingTo: url)
+                defer { try? handle.close() }
                 try handle.seekToEnd()
                 try handle.write(contentsOf: data)
-                try handle.close()
-            } catch {
-                try? handle.close()
-            }
-        } else {
-            try? data.write(to: url, options: .atomic)
+            } catch { failed() }
         }
     }
 
     func reveal(serverName: String, conversationName: String) {
+        flush()
         guard let url = logURL(serverName: serverName, conversationName: conversationName, createDirectories: true) else { return }
-        if !fileManager.fileExists(atPath: url.path) { fileManager.createFile(atPath: url.path, contents: nil) }
+        if !fileManager.fileExists(atPath: url.path) { fileManager.createFile(atPath: url.path, contents: nil, attributes: [.posixPermissions: 0o600]) }
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     func revealLogsFolder() {
-        guard let appSupport = fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
-        let directory = appSupport.appendingPathComponent("MacRelay/Logs", isDirectory: true)
-        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let directory = root.deletingLastPathComponent()
+        try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
         NSWorkspace.shared.open(directory)
     }
 
     func recentMessages(serverName: String, conversationName: String, limit: Int = 250) -> [ChatMessage] {
+        flush()
         guard limit > 0,
               let directory = logDirectory(serverName: serverName, conversationName: conversationName),
               let files = try? fileManager.contentsOfDirectory(
@@ -59,13 +82,14 @@ final class LogManager {
         for file in logFiles where messages.count < candidateLimit && remainingBytes > 0 {
             let maximumBytes = min(remainingBytes, 128 * 1_024)
             guard let tail = readTail(of: file, maximumBytes: maximumBytes),
-                  let contents = String(data: tail.data, encoding: .utf8) else { continue }
+                  !tail.data.isEmpty else { continue }
+            let contents = String(decoding: tail.data, as: UTF8.self)
             remainingBytes -= tail.data.count
 
             var lines = contents.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
             if tail.wasTruncated, !lines.isEmpty { lines.removeFirst() }
             let available = candidateLimit - messages.count
-            let parsed = lines.suffix(available).compactMap { parse($0, file: file) }
+            let parsed = lines.suffix(available).compactMap { parse($0) }
             messages.insert(contentsOf: parsed, at: 0)
         }
 
@@ -87,17 +111,16 @@ final class LogManager {
         createDirectories: Bool
     ) -> URL? {
         guard let directory = logDirectory(serverName: serverName, conversationName: conversationName) else { return nil }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        if createDirectories { try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true) }
-        return directory.appendingPathComponent(formatter.string(from: date) + ".log")
+        if createDirectories { try? fileManager.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700]) }
+        return directory.appendingPathComponent(Self.day.string(from: date) + ".log")
     }
 
     private func logDirectory(serverName: String, conversationName: String) -> URL? {
-        fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("MacRelay/Logs", isDirectory: true)
-            .appendingPathComponent(safeComponent(serverName), isDirectory: true)
-            .appendingPathComponent(safeComponent(conversationName), isDirectory: true)
+        guard UUID(uuidString: serverName) != nil else { return nil }
+        let digest = SHA256.hash(data: Data(conversationName.lowercased().utf8))
+        let key = digest.map { String(format: "%02x", $0) }.joined()
+        return root.appendingPathComponent(serverName, isDirectory: true)
+            .appendingPathComponent(key, isDirectory: true)
     }
 
     private func readTail(of url: URL, maximumBytes: Int) -> (data: Data, wasTruncated: Bool)? {
@@ -117,62 +140,43 @@ final class LogManager {
         }
     }
 
-    private func parse(_ line: String, file: URL) -> ChatMessage? {
+    private func parse(_ line: String) -> ChatMessage? {
         guard line.hasPrefix("["), line.count >= 11,
               let closingBracket = line.firstIndex(of: "]") else { return nil }
-        let timeStart = line.index(after: line.startIndex)
-        let time = String(line[timeStart..<closingBracket])
-        let contentStart = line.index(after: closingBracket)
-        let content = line[contentStart...].trimmingCharacters(in: .whitespaces)
-        guard !content.isEmpty else { return nil }
-
-        let dateFormatter = DateFormatter()
-        dateFormatter.locale = Locale(identifier: "en_US_POSIX")
-        dateFormatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let day = file.deletingPathExtension().lastPathComponent
-        let timestamp = dateFormatter.date(from: "\(day) \(time)") ?? Date()
-
-        if content.hasPrefix("<"), let end = content.firstIndex(of: ">") {
-            let sender = String(content[content.index(after: content.startIndex)..<end])
-            let text = content[content.index(after: end)...].trimmingCharacters(in: .whitespaces)
-            return ChatMessage(timestamp: timestamp, sender: sender, text: text)
-        }
-
-        let text = content.hasPrefix("* ") ? String(content.dropFirst(2)) : content
-        return ChatMessage(timestamp: timestamp, text: text, kind: .event)
+        let header = line.dropFirst().prefix(while: { $0 != "]" }).split(separator: "|", omittingEmptySubsequences: false)
+        guard header.count == 5, let seconds = Double(header[1]), seconds.isFinite,
+              let kind = MessageKind(rawValue: String(header[2])),
+              let sender = Data(base64Encoded: String(header[3])),
+              let identifier = Data(base64Encoded: String(header[4])) else { return nil }
+        let nick = String(decoding: sender, as: UTF8.self)
+        let prefix = marker(nick, kind)
+        let body = line[line.index(after: closingBracket)...]
+        guard body.hasPrefix(prefix) else { return nil }
+        return ChatMessage(timestamp: Date(timeIntervalSinceReferenceDate: seconds),
+                           sender: nick.isEmpty ? nil : nick, text: String(body.dropFirst(prefix.count)),
+                           kind: kind, messageID: identifier.isEmpty ? nil : String(decoding: identifier, as: UTF8.self))
     }
 
-    private func safeComponent(_ value: String) -> String {
-        let invalid = CharacterSet(charactersIn: "/:\\").union(.controlCharacters)
-        let cleaned = value.components(separatedBy: invalid).joined(separator: "_")
-        return cleaned.isEmpty || cleaned == "." || cleaned == ".." ? "Ukjent" : String(cleaned.prefix(120))
+    private func marker(_ nick: String, _ kind: MessageKind) -> String {
+        if nick.isEmpty { return " * " }
+        return kind == .action ? " * \(nick) " : " <\(nick)> "
     }
 
     private func format(_ message: ChatMessage) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "HH:mm:ss"
-        let timestamp = formatter.string(from: message.timestamp)
-        if let sender = message.sender {
-            let marker = message.kind == .action ? "*" : "<\(sender)>"
-            return "[\(timestamp)] \(message.kind == .action ? marker + " " + sender : marker) \(message.text)"
-        }
-        return "[\(timestamp)] * \(message.text)"
+        let time = Self.time.string(from: message.timestamp)
+        let nick = message.sender ?? ""
+        let sender = Data(nick.utf8).base64EncodedString()
+        let identifier = Data((message.messageID ?? "").utf8).base64EncodedString()
+        let header = "[\(time)|\(message.timestamp.timeIntervalSinceReferenceDate)|\(message.kind.rawValue)|\(sender)|\(identifier)]"
+        return header + marker(nick, message.kind) + message.text
     }
 
-    private struct HistoryMessageKey: Hashable {
-        let secondOfDay: Int
-        let sender: String?
-        let text: String
-        let kind: String
-
+    private enum HistoryMessageKey: Hashable {
+        case server(String)
+        case content(Date, String?, String, MessageKind)
         init(_ message: ChatMessage) {
-            let components = Calendar.current.dateComponents([.hour, .minute, .second], from: message.timestamp)
-            secondOfDay = (components.hour ?? 0) * 3_600
-                + (components.minute ?? 0) * 60
-                + (components.second ?? 0)
-            sender = message.sender?.lowercased()
-            text = message.text
-            kind = message.kind.rawValue
+            if let id = message.messageID, !id.isEmpty { self = .server(id) }
+            else { self = .content(message.timestamp, message.sender?.lowercased(), message.text, message.kind) }
         }
     }
 }

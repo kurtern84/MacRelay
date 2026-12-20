@@ -1,3 +1,4 @@
+import MacRelayCore
 import AppKit
 import ServiceManagement
 import SwiftUI
@@ -36,6 +37,9 @@ struct ContentView: View {
                 SettingsLink { Label("Serverinnstillinger", systemImage: "gearshape") }
             }
         }
+        .alert("Lagring", isPresented: Binding(get: { store.storageWarning != nil }, set: { if !$0 { store.storageWarning = nil } })) {
+            Button("OK") { store.storageWarning = nil }
+        } message: { Text(store.storageWarning ?? "") }
         .sheet(isPresented: $store.showJoinChannel) {
             JoinChannelView().environmentObject(store)
         }
@@ -346,9 +350,11 @@ private struct MessageRow: View {
         .background(message.isMention ? Color.orange.opacity(0.10) : Color.clear)
     }
 
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     private func linkifiedText(_ text: String) -> AttributedString {
         var attributed = AttributedString(text)
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+        guard let detector = Self.linkDetector else {
             return attributed
         }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -358,7 +364,7 @@ private struct MessageRow: View {
             let upperOffset = text.distance(from: text.startIndex, to: stringRange.upperBound)
             let lower = attributed.characters.index(attributed.startIndex, offsetBy: lowerOffset)
             let upper = attributed.characters.index(attributed.startIndex, offsetBy: upperOffset)
-            attributed[lower..<upper].link = url
+            attributed[lower..<upper][AttributeScopes.FoundationAttributes.LinkAttribute.self] = url
         }
         return attributed
     }
@@ -438,11 +444,40 @@ private struct JoinChannelView: View {
 }
 
 struct ServerSettingsView: View {
+    @State private var draft = ProfileDraft.fresh()
+    @State private var failure: String?
+    @State private var confirmDelete = false
+    @State private var restore = true
+    private var selection: Binding<UUID> {
+        Binding(get: { draft.profile.id }, set: { id in
+            if let p = store.profiles.first(where: { $0.id == id }) { draft = ProfileDraft(p) }
+        })
+    }
+
+    private func save(deleting: Bool = false) {
+        do {
+            try store.apply(draft, deleting: deleting)
+            store.restorePreviousSession = restore
+            UserDefaults.standard.set(restore, forKey: "MacRelay.restorePreviousSession.v1")
+            showInMenuBar = menuDraft
+            hideDockIcon = dockDraft
+            keepRunningWhenWindowClosed = runningDraft
+            if launchAtLoginEnabled != loginOriginal { setLaunchAtLogin(launchAtLoginEnabled) }
+            dismiss()
+        } catch {
+            failure = "Lagring mislyktes. Kontroller nøkkelring, eventuelle nyere profilendringer og lokal historikk."
+        }
+    }
+
     @EnvironmentObject private var store: IRCStore
     @Environment(\.dismiss) private var dismiss
     @AppStorage(AppPreferenceKeys.showInMenuBar) private var showInMenuBar = false
     @AppStorage(AppPreferenceKeys.keepRunningWhenWindowClosed) private var keepRunningWhenWindowClosed = true
     @AppStorage(AppPreferenceKeys.hideDockIcon) private var hideDockIcon = false
+    @State private var menuDraft = false
+    @State private var runningDraft = true
+    @State private var dockDraft = false
+    @State private var loginOriginal = false
     @State private var launchAtLoginEnabled = false
     @State private var launchAtLoginMessage: String?
 
@@ -450,110 +485,111 @@ struct ServerSettingsView: View {
         Form {
             Section("Favorittserver") {
                 HStack {
-                    Picker("Profil", selection: Binding(
-                        get: { store.configuration.id },
-                        set: { id in
-                            Task { @MainActor in
-                                await Task.yield()
-                                store.selectProfile(id)
-                            }
-                        }
-                    )) {
+                    Picker("Profil", selection: selection) {
+                        if draft.newProfile { Text("Ny server").tag(draft.profile.id) }
                         ForEach(store.profiles) { profile in Text(profile.name).tag(profile.id) }
                     }
                     .disabled(store.connectionState != .disconnected)
-                    Button { store.addProfile() } label: { Image(systemName: "plus") }
+                    Button { draft = .fresh() } label: { Image(systemName: "plus") }
                         .help("Ny serverprofil")
                         .disabled(store.connectionState != .disconnected)
-                    Button(role: .destructive) { store.deleteCurrentProfile() } label: { Image(systemName: "minus") }
+                    Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "minus") }
                         .help("Slett serverprofil")
-                        .disabled(store.connectionState != .disconnected || store.profiles.count < 2)
+                        .disabled(store.connectionState != .disconnected || store.profiles.count < 2 || draft.newProfile)
                 }
-                TextField("Profilnavn", text: $store.configuration.name)
+                TextField("Profilnavn", text: $draft.profile.name)
             }
 
             Section("Server") {
-                TextField("Adresse", text: $store.configuration.host)
-                TextField("Port", value: $store.configuration.port, format: .number.grouping(.never))
-                Toggle("Bruk TLS", isOn: $store.configuration.useTLS)
-                Toggle("Tillat selvsignert sertifikat", isOn: $store.configuration.allowUntrustedCertificate)
-                    .disabled(!store.configuration.useTLS)
-                if store.configuration.allowUntrustedCertificate && store.configuration.useTLS {
-                    Label("Bruk bare dette for en server du stoler på. Sertifikatet blir ikke verifisert av macOS.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                TextField("Adresse", text: Binding(get: { draft.profile.host }, set: { value in
+                    if draft.profile.host != value { draft.changeDestination(); draft.profile.host = value }
+                }))
+                TextField("Port", value: Binding(get: { draft.profile.port }, set: { value in
+                    if draft.profile.port != value { draft.changeDestination(); draft.profile.port = value }
+                }), format: .number.grouping(.never))
+                Toggle("Bruk TLS", isOn: Binding(get: { draft.profile.useTLS }, set: { value in
+                    if draft.profile.useTLS != value { draft.changeDestination(); draft.profile.useTLS = value }
+                }))
+                if draft.profile.useTLS {
+                    TextField("SHA-256 for selvsignert sertifikat", text: Binding(
+                        get: { draft.profile.certificateSHA256 }, set: { draft.setPin($0) }
+                    ))
+                    Text("Bruk bare et fingeravtrykk kontrollert hos serveransvarlig. Tomt felt krever et gyldig, betrodd sertifikat.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if draft.profile.allowUntrustedCertificate {
+                        Text("Tidligere sertifikatunntak krever bekreftelse.").foregroundStyle(.orange)
+                        Button("Bruk vanlig sertifikatkontroll") { draft.setPin("") }
+                    }
+                }
+                if draft.loadFailed { Text("Nøkkelringen kunne ikke leses. Prøv igjen senere.").foregroundStyle(.orange) }
+                if draft.requiresConfirmation {
+                    Toggle("Jeg har kontrollert serveren og vil bruke de lagrede passordene her", isOn: $draft.confirmLegacy)
+                }
+                if draft.newProfile && draft.destinationChanged {
+                    Text("Ny server lagres separat. Den opprinnelige profilen beholdes.").font(.caption)
                 }
             }
 
             Section("Identitet") {
-                TextField("Kallenavn", text: $store.configuration.nickname)
-                TextField("Alternativt kallenavn", text: $store.configuration.alternateNickname)
-                TextField("Brukernavn", text: $store.configuration.username)
-                TextField("Virkelig navn", text: $store.configuration.realName)
-                SecureField("IRC PASS (valgfritt)", text: $store.ircPassword)
+                TextField("Kallenavn", text: $draft.profile.nickname)
+                TextField("Alternativt kallenavn", text: $draft.profile.alternateNickname)
+                TextField("Brukernavn", text: $draft.profile.username)
+                TextField("Virkelig navn", text: $draft.profile.realName)
+                SecureField("IRC PASS (valgfritt)", text: $draft.credentials.irc)
                 Text("Sendes som IRC PASS før innlogging. Brukes blant annet av ZNC og IRC-servere som krever serverautentisering.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                SecureField("NickServ-passord (valgfritt)", text: $store.nickServPassword)
-                Text("NickServ-passordet lagres bare i macOS Keychain.")
+                SecureField("NickServ-passord (valgfritt)", text: $draft.credentials.nick)
+                Text("Passord lagres i nøkkelringen og kan synkroniseres med iCloud-nøkkelring.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("Automatisk tilkobling") {
-                TextField("Kanaler, separert med komma", text: $store.configuration.autoJoinChannels)
-                Toggle("Gjenopprett forrige økt ved oppstart", isOn: $store.restorePreviousSession)
+                TextField("Kanaler, separert med komma", text: $draft.profile.autoJoinChannels)
+                Toggle("Gjenopprett forrige økt ved oppstart", isOn: $restore)
                 Text("Eksempel: #swift, #macos").font(.caption).foregroundStyle(.secondary)
             }
 
             Section("Automatisk away") {
-                Toggle("Sett meg som away automatisk", isOn: $store.configuration.autoAwayEnabled)
-                Toggle("Start som away ved tilkobling", isOn: $store.configuration.startAwayOnConnect)
-                Picker("Inaktivitet", selection: $store.configuration.autoAwayMinutes) {
+                Toggle("Sett meg som away automatisk", isOn: $draft.profile.autoAwayEnabled)
+                Toggle("Start som away ved tilkobling", isOn: $draft.profile.startAwayOnConnect)
+                Picker("Inaktivitet", selection: $draft.profile.autoAwayMinutes) {
                     ForEach([5, 10, 15, 30, 60], id: \.self) { minutes in
                         Text("\(minutes) minutter").tag(minutes)
                     }
                 }
-                .disabled(!store.configuration.autoAwayEnabled)
-                TextField("Away-melding", text: $store.configuration.autoAwayMessage)
-                    .disabled(!store.configuration.autoAwayEnabled && !store.configuration.startAwayOnConnect)
+                .disabled(!draft.profile.autoAwayEnabled)
+                TextField("Away-melding", text: $draft.profile.autoAwayMessage)
+                    .disabled(!draft.profile.autoAwayEnabled && !draft.profile.startAwayOnConnect)
                 Text("Start som away overstyrer tidsintervallet og beholdes til valget slås av.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("Logger og varsling") {
-                Toggle("Logg kanaler og private samtaler", isOn: $store.configuration.loggingEnabled)
-                Toggle("Vis macOS-varsel når navnet mitt nevnes", isOn: $store.configuration.notifyOnMention)
-                Toggle("Spill diskret IRC-varsellyd", isOn: $store.configuration.playNotificationSounds)
+                Toggle("Logg kanaler og private samtaler", isOn: $draft.profile.loggingEnabled)
+                Toggle("Vis macOS-varsel når navnet mitt nevnes", isOn: $draft.profile.notifyOnMention)
+                Toggle("Spill diskret IRC-varsellyd", isOn: $draft.profile.playNotificationSounds)
                 Text("Bruker macOS-systemlyden Glass ved omtaler og uleste private meldinger.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("Meldinger ved frakobling") {
-                TextField("Leave-melding", text: $store.configuration.partMessage)
-                TextField("Quit-melding", text: $store.configuration.quitMessage)
+                TextField("Leave-melding", text: $draft.profile.partMessage)
+                TextField("Quit-melding", text: $draft.profile.quitMessage)
                 Text("Leave-meldingen sendes med PART. Quit-meldingen sendes ved manuell frakobling.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
 
             Section("MacRelay i menylinjen") {
-                Toggle("Vis MacRelay i menylinjen", isOn: showInMenuBarBinding)
-                Toggle("La MacRelay kjøre når hovedvinduet lukkes", isOn: $keepRunningWhenWindowClosed)
-                Toggle("Skjul Dock-ikon når menylinjemodus er aktiv", isOn: hideDockIconBinding)
-                    .disabled(!showInMenuBar)
-                Toggle("Åpne MacRelay ved innlogging", isOn: Binding(
-                    get: { launchAtLoginEnabled },
-                    set: { enabled in
-                        Task { @MainActor in
-                            await Task.yield()
-                            launchAtLoginEnabled = enabled
-                            setLaunchAtLogin(enabled)
-                        }
-                    }
-                ))
+                Toggle("Vis MacRelay i menylinjen", isOn: $menuDraft)
+                Toggle("La MacRelay kjøre når hovedvinduet lukkes", isOn: $runningDraft)
+                Toggle("Skjul Dock-ikon når menylinjemodus er aktiv", isOn: $dockDraft)
+                    .disabled(!menuDraft)
+                Toggle("Åpne MacRelay ved innlogging", isOn: $launchAtLoginEnabled)
                 if let launchAtLoginMessage {
                     Text(launchAtLoginMessage)
                         .font(.caption)
@@ -566,57 +602,32 @@ struct ServerSettingsView: View {
 
             HStack {
                 Spacer()
-                Button("Lagre") {
-                    store.saveConfiguration()
-                    dismiss()
-                }
+                Button("Avbryt") { dismiss() }
+                Button("Lagre") { save() }.disabled(!draft.valid)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .formStyle(.grouped)
+        .confirmationDialog("Slette profilen og lokale profillogger? Eldre navnebaserte logger beholdes.", isPresented: $confirmDelete) {
+            Button("Slett profil og historikk", role: .destructive) { save(deleting: true) }
+            Button("Avbryt", role: .cancel) {}
+        }
+        .alert("Kunne ikke lagre", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK") { failure = nil }
+        } message: { Text(failure ?? "") }
         .navigationTitle("IRC-servere")
         .onAppear {
-            Task { @MainActor in
-                await Task.yield()
-                refreshLaunchAtLoginState()
-            }
+            if let host = store.pendingServerHost {
+                draft = .fresh(host: host)
+                store.pendingServerHost = nil
+            } else { draft = ProfileDraft(store.configuration) }
+            restore = store.restorePreviousSession
+            menuDraft = showInMenuBar
+            runningDraft = keepRunningWhenWindowClosed
+            dockDraft = hideDockIcon
+            refreshLaunchAtLoginState()
+            loginOriginal = launchAtLoginEnabled
         }
-    }
-
-    private var showInMenuBarBinding: Binding<Bool> {
-        Binding(
-            get: { showInMenuBar },
-            set: { enabled in
-                Task { @MainActor in
-                    await Task.yield()
-                    UserDefaults.standard.set(enabled, forKey: AppPreferenceKeys.showInMenuBar)
-                    showInMenuBar = enabled
-                    MacRelayMenuBarController.shared.setVisible(enabled)
-                    (NSApp.delegate as? MacRelayAppDelegate)?.applyActivationPolicy(
-                        showInMenuBar: enabled,
-                        hideDockIcon: hideDockIcon
-                    )
-                }
-            }
-        )
-    }
-
-    private var hideDockIconBinding: Binding<Bool> {
-        Binding(
-            get: { hideDockIcon },
-            set: { enabled in
-                Task { @MainActor in
-                    await Task.yield()
-                    UserDefaults.standard.set(enabled, forKey: AppPreferenceKeys.hideDockIcon)
-                    hideDockIcon = enabled
-                    MacRelayMenuBarController.shared.setVisible(showInMenuBar)
-                    (NSApp.delegate as? MacRelayAppDelegate)?.applyActivationPolicy(
-                        showInMenuBar: showInMenuBar,
-                        hideDockIcon: enabled
-                    )
-                }
-            }
-        )
     }
 
     private func setLaunchAtLogin(_ enabled: Bool) {

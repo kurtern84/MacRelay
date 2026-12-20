@@ -43,6 +43,9 @@ struct IOSContentView: View {
             }
         }
         .navigationSplitViewStyle(.balanced)
+        .alert("Lagring", isPresented: Binding(get: { store.storageWarning != nil }, set: { if !$0 { store.storageWarning = nil } })) {
+            Button("OK") { store.storageWarning = nil }
+        } message: { Text(store.storageWarning ?? "") }
         .sheet(isPresented: $store.showingSettings) {
             NavigationStack { SettingsView(store: store) }
         }
@@ -344,9 +347,11 @@ private struct MessageRow: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private static let linkDetector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
+
     private func linkifiedText(_ text: String) -> AttributedString {
         var attributed = AttributedString(text)
-        guard let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue) else {
+        guard let detector = Self.linkDetector else {
             return attributed
         }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
@@ -356,7 +361,7 @@ private struct MessageRow: View {
             let upperOffset = text.distance(from: text.startIndex, to: stringRange.upperBound)
             let lower = attributed.characters.index(attributed.startIndex, offsetBy: lowerOffset)
             let upper = attributed.characters.index(attributed.startIndex, offsetBy: upperOffset)
-            attributed[lower..<upper].link = url
+            attributed[lower..<upper][AttributeScopes.FoundationAttributes.LinkAttribute.self] = url
         }
         return attributed
     }
@@ -383,55 +388,91 @@ private struct UserListView: View {
 }
 
 private struct SettingsView: View {
+    @State private var draft = ProfileDraft.fresh()
+    @State private var failure: String?
+    @State private var confirmDelete = false
+
+    private var selection: Binding<UUID> {
+        Binding(get: { draft.profile.id }, set: { id in
+            if let p = store.profiles.first(where: { $0.id == id }) { draft = ProfileDraft(p) }
+        })
+    }
+
+    private func save(deleting: Bool = false) {
+        do {
+            try store.apply(draft, deleting: deleting)
+            dismiss()
+        } catch {
+            failure = "Lagring mislyktes. Kontroller nøkkelring, eventuelle nyere profilendringer og lokal historikk."
+        }
+    }
+
     @ObservedObject var store: IOSIRCStore
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         Form {
             Section("Serverprofil") {
-                Picker("Profil", selection: Binding(
-                    get: { store.configuration.id },
-                    set: { store.switchProfile($0) }
-                )) {
+                Picker("Profil", selection: selection) {
+                    if draft.newProfile { Text("Ny server").tag(draft.profile.id) }
                     ForEach(store.profiles) { profile in Text(profile.name).tag(profile.id) }
                 }
-                Button("Legg til profil") { store.addProfile() }
-                Button("Slett profil", role: .destructive) { store.deleteCurrentProfile() }
-                    .disabled(store.profiles.count == 1)
+                Button("Legg til profil") { draft = .fresh() }
+                Button("Slett profil", role: .destructive) { confirmDelete = true }
+                    .disabled(store.profiles.count == 1 || draft.newProfile)
             }
 
             Section("Server") {
-                TextField("Profilnavn", text: $store.configuration.name)
-                TextField("Adresse", text: $store.configuration.host)
+                TextField("Profilnavn", text: $draft.profile.name)
+                TextField("Adresse", text: Binding(get: { draft.profile.host }, set: { value in
+                    if draft.profile.host != value { draft.changeDestination(); draft.profile.host = value }
+                }))
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("Port", value: $store.configuration.port, format: .number)
+                TextField("Port", value: Binding(get: { draft.profile.port }, set: { value in
+                    if draft.profile.port != value { draft.changeDestination(); draft.profile.port = value }
+                }), format: .number)
                     .keyboardType(.numberPad)
-                Toggle("Bruk TLS", isOn: $store.configuration.useTLS)
-                Toggle("Tillat selvsignert sertifikat", isOn: $store.configuration.allowUntrustedCertificate)
-                if store.configuration.allowUntrustedCertificate {
-                    Label("Bruk bare dette for en server du stoler på.", systemImage: "exclamationmark.triangle.fill")
-                        .font(.caption).foregroundStyle(.orange)
+                Toggle("Bruk TLS", isOn: Binding(get: { draft.profile.useTLS }, set: { value in
+                    if draft.profile.useTLS != value { draft.changeDestination(); draft.profile.useTLS = value }
+                }))
+                if draft.profile.useTLS {
+                    TextField("SHA-256 for selvsignert sertifikat", text: Binding(
+                        get: { draft.profile.certificateSHA256 }, set: { draft.setPin($0) }
+                    ))
+                    Text("Bruk bare et fingeravtrykk kontrollert hos serveransvarlig. Tomt felt krever et gyldig, betrodd sertifikat.")
+                        .font(.caption).foregroundStyle(.secondary)
+                    if draft.profile.allowUntrustedCertificate {
+                        Text("Tidligere sertifikatunntak krever bekreftelse.").foregroundStyle(.orange)
+                        Button("Bruk vanlig sertifikatkontroll") { draft.setPin("") }
+                    }
+                }
+                if draft.loadFailed { Text("Nøkkelringen kunne ikke leses. Prøv igjen senere.").foregroundStyle(.orange) }
+                if draft.requiresConfirmation {
+                    Toggle("Jeg har kontrollert serveren og vil bruke de lagrede passordene her", isOn: $draft.confirmLegacy)
+                }
+                if draft.newProfile && draft.destinationChanged {
+                    Text("Ny server lagres separat. Den opprinnelige profilen beholdes.").font(.caption)
                 }
             }
 
             Section("Identitet") {
-                TextField("Kallenavn", text: $store.configuration.nickname)
+                TextField("Kallenavn", text: $draft.profile.nickname)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("Alternativt kallenavn", text: $store.configuration.alternateNickname)
+                TextField("Alternativt kallenavn", text: $draft.profile.alternateNickname)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("Brukernavn", text: $store.configuration.username)
+                TextField("Brukernavn", text: $draft.profile.username)
                     .textContentType(.username)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
-                TextField("Virkelig navn", text: $store.configuration.realName)
+                TextField("Virkelig navn", text: $draft.profile.realName)
             }
 
             Section {
-                SecureField("IRC PASS (valgfritt)", text: $store.ircPassword)
+                SecureField("IRC PASS (valgfritt)", text: $draft.credentials.irc)
                     .textContentType(.password)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 Text("Sendes som IRC PASS før innlogging. Brukes blant annet av ZNC og IRC-servere som krever serverautentisering.")
                     .font(.caption).foregroundStyle(.secondary)
-                SecureField("NickServ-passord (valgfritt)", text: $store.nickServPassword)
+                SecureField("NickServ-passord (valgfritt)", text: $draft.credentials.nick)
                     .textContentType(.password)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
                 Text("IRC PASS og NickServ-passord lagres separat i Keychain.")
@@ -441,29 +482,44 @@ private struct SettingsView: View {
             }
 
             Section("Automatisk tilkobling") {
-                TextField("Kanaler, separert med komma", text: $store.configuration.autoJoinChannels)
+                TextField("Kanaler, separert med komma", text: $draft.profile.autoJoinChannels)
                     .textInputAutocapitalization(.never).autocorrectionDisabled()
             }
 
             Section("Meldinger ved frakobling") {
-                TextField("Leave-melding", text: $store.configuration.partMessage)
-                TextField("Quit-melding", text: $store.configuration.quitMessage)
+                TextField("Leave-melding", text: $draft.profile.partMessage)
+                TextField("Quit-melding", text: $draft.profile.quitMessage)
                 Text("Leave-meldingen sendes med PART. Quit-meldingen sendes ved manuell frakobling.")
                     .font(.caption).foregroundStyle(.secondary)
             }
 
+            Section("Historikk") {
+                Toggle("Lagre samtalehistorikk på enheten", isOn: $draft.profile.loggingEnabled)
+                Text("Deaktivering stopper ny lagring. Eksisterende historikk beholdes.").font(.caption)
+            }
             Section("Varsler") {
-                Toggle("Varsle når navnet mitt nevnes", isOn: $store.configuration.notifyOnMention)
+                Toggle("Varsle når navnet mitt nevnes", isOn: $draft.profile.notifyOnMention)
                 Text("Lokale varsler virker mens iOS-appen er tilkoblet. Varsler når appen er avsluttet krever APNs via en bouncer eller push-tjeneste.")
                     .font(.caption).foregroundStyle(.secondary)
             }
         }
+        .confirmationDialog("Slette profilen og tilhørende lokal historikk?", isPresented: $confirmDelete) {
+            Button("Slett profil og historikk", role: .destructive) { save(deleting: true) }
+            Button("Avbryt", role: .cancel) {}
+        }
+        .alert("Kunne ikke lagre", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } })) {
+            Button("OK") { failure = nil }
+        } message: { Text(failure ?? "") }
         .navigationTitle("IRC-servere")
+        .onAppear {
+            draft = store.creatingProfile ? .fresh() : ProfileDraft(store.configuration)
+            store.creatingProfile = false
+        }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .cancellationAction) { Button("Avbryt") { dismiss() } }
             ToolbarItem(placement: .confirmationAction) {
-                Button("Lagre") { store.saveProfile(); dismiss() }
+                Button("Lagre") { save() }.disabled(!draft.valid)
             }
         }
     }

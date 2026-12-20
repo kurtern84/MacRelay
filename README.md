@@ -6,13 +6,17 @@ Målet er en enkel, rask og helt native Mac-opplevelse som gjenskaper følelsen 
 
 MacRelay fokuserer på moderne IRCv3-støtte, sømløs ZNC-integrasjon og klienter som føles hjemme på både macOS og iOS.
 
-**Versjon 1.1 · build 2**
+**MacRelay 1.2 · bygg 3** · macOS 14+ · iOS og iPadOS 17+
 
-[Last ned MacRelay som DMG](dist/MacRelay.dmg)
+[Last ned MacRelay.dmg](https://github.com/kurtern84/MacRelay/releases/download/v1.2/MacRelay.dmg) · [Utgivelsesnotater](docs/RELEASE-1.2.md) · [MacRelay hos Varion](https://varion.no/macrelay)
 
-> **Testversjon**
->
-> Den vedlagte appen er ikke notarized av Apple. macOS kan derfor be deg bekrefte åpning av appen. Last bare ned og åpne programmet dersom du stoler på denne kildekoden og utgiveren.
+Mac-appen og diskbildet er signert med Developer ID Application. Apple har notarisert diskbildet, og notariseringsbilletten følger med. Gatekeeper har godkjent både appen og diskbildet på Mac.
+
+SHA-256 for `MacRelay.dmg` (1.2, bygg 3)
+
+```text
+6db9fa351323dd81ba6409094755c1a1580a04ed36a748f622fedf4814e6c60a
+```
 
 ![MacRelay kanalvisning](docs/screenshots/main-chat.png)
 
@@ -40,17 +44,17 @@ Fokus er på:
 - IRC over vanlig TCP eller TLS
 - Favorittservere og flere serverprofiler
 - Automatisk tilkobling og kanal-join
-- IRC PASS for ZNC og passordbeskyttede IRC-servere (lagret i macOS Keychain)
+- IRC PASS for ZNC og passordbeskyttede IRC-servere via TLS
 - Automatisk ZNC-gjenkjenning
 - Automatisk IRCv3 capability-forhandling
 - ZNC-playback med nøyaktig `server-time`
 - Automatisk deduplisering av replayede meldinger
 - Sømløs bruk av flere MacRelay-klienter mot samme ZNC-instans
-- Robust reconnect etter macOS-dvale og midlertidige nettverksbrudd
+- Automatisk forsøk på gjenoppkobling etter macOS-dvale og midlertidige nettverksbrudd
 - Automatisk Away basert på systemets inaktivitetstid
 - Fast Away ved tilkobling (valgfritt)
 - Alternativt nick
-- Separat NickServ-passord lagret i macOS Keychain
+- Eget NickServ-passord i nøkkelringen
 - Kanal-topic
 - Klassisk brukerstatus (`@`, `%`, `+`)
 - Sortert brukerliste
@@ -74,25 +78,23 @@ Fokus er på:
 
 ---
 
-# Installere testversjonen
+# Nytt i 1.2
 
-1. Last ned [`MacRelay.dmg`](dist/MacRelay.dmg)
-2. Åpne DMG-filen.
-3. Dra **MacRelay** til **Programmer / Applications**.
-4. Start MacRelay fra Programmer-mappen.
+- Lagrede passord krever TLS og knyttes til riktig profil og server. For selvsignerte sertifikater må du bekrefte et kontrollert SHA-256-fingeravtrykk.
+- Klienten avviser ugyldige IRC-linjer, begrenser mottaksbufferen og forkaster forsinkede hendelser fra tidligere forbindelser. Rå IRC-linjer skrives ikke lenger til feilsøkingskonsollen.
+- Profilene holder samtaler, historikk og ventende kanalvalg adskilt. Avbryt forkaster endringer i serverinnstillingene. iCloud lagrer revisjoner per profil.
+- ZNC-avspilling bruker meldings-ID og fullstendige tidsstempler for å skille meldinger. Klienten gjenbruker tidsformatering og sorterer brukerlisten én gang per kombinert modusendring.
+- iOS samler historikkendringer før skriving til beskyttede filer. Mac skriver nye logger på en egen kø. Begge appene inkluderer et [personvernmanifest](PrivacyInfo.xcprivacy).
 
-Hvis Gatekeeper blokkerer første oppstart, kan du:
+---
 
-- høyreklikke på MacRelay og velge **Åpne**
-- eller godkjenne appen under:
+# Installere på Mac
 
-**Systeminnstillinger → Personvern og sikkerhet**
-
-### SHA-256
-
-```text
-aef965c991e17e78404f0da4a338dcb9d24f5893396412fd2ad5d78498f3023f
-```
+1. Velg versjon 1.2 (bygg 3) på [Varion](https://varion.no/macrelay) eller i [GitHub Releases](https://github.com/kurtern84/MacRelay/releases). Last ned `MacRelay.dmg` for macOS.
+2. Kontroller filen før du åpner den. Kjør `shasum -a 256 ~/Downloads/MacRelay.dmg` i Terminal og sammenlign alle 64 tegn med kontrollsummen for samme utgivelse. Filen kan ha et annet navn hvis du har lastet den ned flere ganger.
+3. Avslutt MacRelay og ta vare på den tidligere appen og lokale data før oppgradering. Åpne DMG-filen, dra **MacRelay** til **Programmer** og løs ut diskbildet.
+4. Start **MacRelay** fra Programmer. Stopp hvis kontrollsummen avviker eller macOS avviser appen. Sjekk utgivelsens signeringsinformasjon før du går videre.
+5. Ved oppgradering fra en profil med sertifikatunntak følger du veiledningen for [ZNC](#znc) før du kobler til.
 
 ---
 
@@ -106,7 +108,9 @@ Bruk feltet **IRC PASS (valgfritt)** med formatet:
 bruker/nettverk:passord
 ```
 
-IRC PASS og NickServ-passord lagres separat i macOS Keychain.
+I 1.2 lagres IRC PASS og NickServ-passord samlet i nøkkelringen, bundet til profil, vert, port, TLS og eventuelt sertifikat. Lagrede passord krever TLS. Ved første bruk av eldre profiler må du kontrollere serveren før du bekrefter overføring av passord. Et tidligere sertifikatunntak krever vanlig systemtillit eller et uavhengig bekreftet SHA-256-fingeravtrykk av serverens sertifikat. Ved bytte av serveradresse, port eller TLS opprettes en egen profil uten de gamle passordene.
+
+For selvsignert TLS må du få SHA-256 for sertifikatet direkte fra serveransvarlig via en uavhengig kanal. Kontroller vert og port, lim inn fingeravtrykket under **Bruk TLS**, bekreft bruk av de lagrede passordene, lagre og velg **Koble til**. Kontroller fingeravtrykket på nytt hvis sertifikatet endres. Med et vanlig, offentlig betrodd sertifikat lar du feltet stå tomt.
 
 MacRelay oppdager ZNC automatisk gjennom dokumenterte IRCv3-capabilities.
 
@@ -167,38 +171,35 @@ Samtaleinnholdet i iOS-skjermbildene er anonymisert.
 
 ---
 
-# Installere iOS companion-appen
+# Installere på iPhone og iPad
 
-iOS-appen distribueres foreløpig ikke som en vanlig nedlastbar appfil.
+iOS-appen bygges fra kildekoden med ditt eget Apple Developer-team. DMG-filen inneholder bare Mac-appen.
 
-Du kan bruke den på én av disse måtene:
+1. Installer Xcode på en Mac. Klon [prosjektet](https://github.com/kurtern84/MacRelay) og åpne `MacRelay.xcodeproj`.
+2. Legg til din egen Apple-konto i **Xcode → Settings → Accounts**. Velg prosjektet, deretter målet **MacRelayiOS → Signing & Capabilities**. Velg ditt eget team og **Automatically manage signing**.
+3. Velg en unik **Bundle Identifier** som teamet ditt kontrollerer, for eksempel `com.example.minirc.ios` med ditt eget domenenavn. Kontroller at teamet og profilen støtter **iCloud → Key-value storage** og **Keychain Sharing**. Se [Apples oversikt over tilgjengelige rettigheter](https://developer.apple.com/help/account/reference/supported-capabilities-ios/).
+4. Tilpass iCloud-identifikatoren og nøkkelringgruppen i [iOS-rettighetene](MacRelayiOS/MacRelayiOS.entitlements) til egne identifikatorer. Behold prefiksene `$(TeamIdentifierPrefix)` og `$(AppIdentifierPrefix)`. For deling med egen Mac-app må samme team, iCloud-lager og nøkkelringgruppe brukes i [Mac-rettighetene](MacRelay/MacRelay.entitlements). Et eget team gir separate data og har ikke tilgang til utgiverens grupper.
+5. Koble til en iPhone eller iPad, godkjenn sammenkoblingen og aktiver utviklermodus hvis iOS ber om det. Velg **MacRelayiOS** som scheme og enheten som mål. Trykk **⌘R**. Xcode bygger, installerer og starter appen. Du kan også velge en iOS-simulator for lokal testing.
 
-- Be om tilgang til MacRelay via TestFlight når en testversjon er tilgjengelig.
-- Klon repoet og kompiler `MacRelayiOS` selv i Xcode med ditt eget Apple Developer-team.
+Ved spørsmål om signering, se [Apples veiledning for egne enheter](https://developer.apple.com/documentation/xcode/distributing-apps-to-your-development-devices). Behold samme team og identifikatorer ved oppgradering for å bevare tilgang til lokale data.
 
-Ved egen kompilering åpner du `MacRelay.xcodeproj`, velger **MacRelayiOS**, velger en iPhone, iPad eller simulator og kjører med `⌘R`.
-
-`MacRelayCore` bygges automatisk som en avhengighet og skal ikke startes separat.
+På en kompakt iPhone åpnes brukerlisten med brukerknappen. På brede iPhone-skjermer med regulær høyde og bredde vises den ved siden av chatten. iPad bruker delt visning.
 
 ---
 
-# Bygge fra kildekode
+# Bygge og teste fra kildekode
 
-1. Klon repoet.
-2. Åpne `MacRelay.xcodeproj` i Xcode.
-3. Velg **MacRelay** for macOS eller **MacRelayiOS** for iPhone/iPad.
-4. Velg riktig Mac, simulator eller fysisk iOS-enhet.
-5. Bygg og kjør med:
+For macOS velger du **MacRelay** og **My Mac** i Xcode, konfigurerer eget team og egne identifikatorer som beskrevet over og trykker **⌘R**. For iPhone og iPad velger du **MacRelayiOS**. Begge mål bygger `MacRelayCore` automatisk.
 
-```text
-⌘R
+Kjør kjernetestene fra prosjektmappen på en Mac med Xcode valgt som utviklerverktøy.
+
+```sh
+swift test --package-path MacRelayCore
 ```
 
-`MacRelayCore` er det delte kodebiblioteket og bygges automatisk. Det skal ikke startes som en egen app.
+Testene dekker blant annet IRC-parsing, TLS-krav, profilbinding, historikk, deduplisering og synkroniseringskonflikter. De bruker syntetiske data.
 
-Krever macOS 14 eller nyere for Mac-appen og iOS/iPadOS 17 eller nyere for companion-appen.
-
-Prosjektet bygger som Universal Binary når både Apple Silicon og Intel er valgt i Xcode.
+Kjør `bash Tests/regression.sh` på macOS med Xcode, Python 3 og OpenSSL for å teste lokale TCP- og TLS-forbindelser, gjenoppkobling og profilisolasjon. Testene bruker isolerte lagre og en midlertidig sertifikatnøkkel. Bruk `bash Tests/regression.sh tsan` for å kjøre med Thread Sanitizer.
 
 ---
 
@@ -224,11 +225,9 @@ MacRelay støtter blant annet:
 
 # Logger
 
-Logger lagres lokalt under:
+I 1.2 ligger Mac-logger i appens Application Support under `MacRelay/ProfileLogs/<profil-ID>`. Tidligere logger i `MacRelay/Logs` beholdes og kan åpnes fra loggmappen. De kobles ikke automatisk til en profil, fordi flere profiler kan ha brukt samme navn.
 
-```text
-~/Library/Application Support/MacRelay/Logs/
-```
+iOS bruker beskyttede historikkfiler i appens Application Support. Deaktivering stanser ny lagring. Eksisterende historikk beholdes. Ved bekreftet sletting av en profil fjernes den tilhørende lokale profilhistorikken på enheten som utfører slettingen.
 
 ---
 
@@ -236,11 +235,11 @@ Logger lagres lokalt under:
 
 - DCC SEND-tilbud oppdages og vises, men direkte filoverføring er foreløpig ikke implementert.
 - Én aktiv IRC-server om gangen. Flere serverprofiler støttes, men bare én servertilkobling kan være aktiv samtidig.
-- Distribusjonsbygget i `dist/` er ment for testing og er ikke notarized av Apple.
-- DMG-filen inneholder bare macOS-appen. iOS companion-appen fås via TestFlight etter forespørsel eller kompileres fra kildekoden i Xcode.
+- På iOS kobler appen fra i bakgrunnen og prøver å gjenoppta forbindelsen når du kommer tilbake. Lokale varsler for omtaler krever at klienten er tilkoblet. Historikk fra fraværet avhenger av serverens avspilling.
+- Profiler og passord kan synkroniseres via iCloud og nøkkelringen. Samtalehistorikk lagres lokalt.
 
 ---
 
-# Lisens
+# Kildekode
 
-Dette prosjektet er publisert som åpen kildekode. Se prosjektets lisensfil for detaljer.
+[MacRelay på GitHub](https://github.com/kurtern84/MacRelay) inneholder begge appene og den delte Swift-pakken MacRelayCore.

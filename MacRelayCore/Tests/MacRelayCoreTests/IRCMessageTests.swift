@@ -18,11 +18,11 @@ final class IRCMessageTests: XCTestCase {
     }
 
     func testParsesServerTimePlaybackMessage() throws {
-        let raw = "@time=2026-08-09T09:15:31.125Z;msgid=abc123 :Kurtern!user@example PRIVMSG #norge :Hei fra ZNC"
+        let raw = "@time=2026-08-09T09:15:31.125Z;msgid=abc123 :ExampleNick!user@example PRIVMSG #norge :Hei fra ZNC"
         let message = try XCTUnwrap(IRCMessage.parse(raw))
 
         XCTAssertEqual(message.command, "PRIVMSG")
-        XCTAssertEqual(message.nickname, "Kurtern")
+        XCTAssertEqual(message.nickname, "ExampleNick")
         XCTAssertEqual(message.parameters, ["#norge", "Hei fra ZNC"])
         XCTAssertEqual(message.tags["msgid"], "abc123")
         XCTAssertNotNil(message.serverTimestamp)

@@ -22,8 +22,9 @@ final class IRCStore: ObservableObject {
     @Published var selectedConversationID: String?
     @Published var profiles: [ServerConfiguration] = []
     @Published var configuration: ServerConfiguration
-    @Published var ircPassword = ""
-    @Published var nickServPassword = ""
+    private var ircPassword = ""
+    private var nickServPassword = ""
+    var pendingServerHost: String?
     @Published var showSettings = false
     @Published var showJoinChannel = false
     @Published var showWhoisPrompt = false
@@ -37,11 +38,13 @@ final class IRCStore: ObservableObject {
     @Published private(set) var isManuallyAway = false
 
     private let connection = IRCConnection()
+    private var credentialsEndpoint: String?
+    @Published var storageWarning: String?
     private let logManager = LogManager()
     private let profilesKey = "MacRelay.serverProfiles.v1"
     private let selectedProfileKey = "MacRelay.selectedProfile.v1"
     private let legacyConfigurationKey = "MacRelay.serverConfiguration.v1"
-    private let ignoredNicksKey = "MacRelay.ignoredNicks.v1"
+    private var ignoredNicksKey: String { "MacRelay.ignoredNicks.v2." + configuration.id.uuidString }
     private static let sessionKey = "MacRelay.session.v1"
     private static let restoreSessionKey = "MacRelay.restorePreviousSession.v1"
     private var currentNickname = ""
@@ -51,6 +54,7 @@ final class IRCStore: ObservableObject {
     private var channelsToRestore: Set<String> = []
     private var ignoredNicks: Set<String> = []
     private var sleepObserver: NSObjectProtocol?
+    private var cloudObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
     private var idleMonitorTask: Task<Void, Never>?
     private var isSystemSleeping = false
@@ -59,7 +63,9 @@ final class IRCStore: ObservableObject {
     private var hasSentRegistration = false
     private var advertisedCapabilities: Set<String> = []
     private var enabledCapabilities: Set<String> = []
-    private var playbackBatches: [String: (conversationID: String, separatorText: String, historyCount: Int)] = [:]
+    private var channelModes = ChannelModes()
+    private var recent = [String: MessageWindow]()
+    private var playbackBatches: [String: (conversationID: String, separatorText: String)] = [:]
     private var isAutoAway = false
     private var isStartAway = false
     private var restoredSelectionID: String?
@@ -89,17 +95,27 @@ final class IRCStore: ObservableObject {
             savedProfiles = [ServerConfiguration()]
         }
 
-        profiles = savedProfiles
-        defaults.removeObject(forKey: legacyConfigurationKey)
+        ICloudProfileStore.synchronize()
+        let merged = ICloudProfileStore.snapshot(local: defaults.data(forKey: profilesKey) == nil && defaults.data(forKey: legacyConfigurationKey) == nil ? [] : savedProfiles).profiles
+        let available = merged.isEmpty ? [ServerConfiguration()] : merged
+        profiles = available
         let selectedID = defaults.string(forKey: selectedProfileKey).flatMap(UUID.init(uuidString:))
         let restoredProfileID = savedSession.flatMap { session in
-            savedProfiles.contains(where: { $0.id == session.profileID }) ? session.profileID : nil
+            available.contains(where: { $0.id == session.profileID }) ? session.profileID : nil
         }
-        configuration = savedProfiles.first(where: { $0.id == restoredProfileID ?? selectedID }) ?? savedProfiles[0]
-        ircPassword = KeychainStore.ircPassword(for: configuration.id)
-        nickServPassword = KeychainStore.password(for: configuration.id)
+        configuration = available.first(where: { $0.id == restoredProfileID ?? selectedID }) ?? available[0]
+        loadCredentials()
+        for profile in savedProfiles {
+            let key = "MacRelay.ignoredNicks.v2." + profile.id.uuidString
+            if defaults.object(forKey: key) == nil, let old = defaults.stringArray(forKey: "MacRelay.ignoredNicks.v1") {
+                defaults.set(old, forKey: key)
+            }
+        }
         ignoredNicks = Set(defaults.stringArray(forKey: ignoredNicksKey) ?? [])
-        publishProfilesToICloud()
+        cloudObserver = NotificationCenter.default.addObserver(forName: NSUbiquitousKeyValueStore.didChangeExternallyNotification,
+            object: NSUbiquitousKeyValueStore.default, queue: .main) { [weak self] _ in
+            Task { @MainActor in self?.importProfilesFromICloud() }
+        }
 
         ensureConversation(id: serverID, name: configuration.name, kind: .server)
         selectedConversationID = serverID
@@ -107,14 +123,15 @@ final class IRCStore: ObservableObject {
             restoreWorkspace(from: savedSession)
         }
 
+        connection.onRejected = { [weak self] in self?.appendStatus("Meldingen ble avvist. Kontroller lengde, linjeskift og TLS.") }
         connection.onLine = { [weak self] line in
-            Task { @MainActor in self?.handle(rawLine: line) }
+            self?.handle(rawLine: line)
         }
         connection.onStateChange = { [weak self] state in
-            Task { @MainActor in self?.handle(connectionState: state) }
+            self?.handle(connectionState: state)
         }
         connection.onUnexpectedClose = { [weak self] in
-            Task { @MainActor in self?.handleUnexpectedDisconnect("Forbindelsen ble lukket av serveren.") }
+            self?.handleUnexpectedDisconnect("Forbindelsen ble lukket av serveren.")
         }
 
         let workspaceNotifications = NSWorkspace.shared.notificationCenter
@@ -133,15 +150,16 @@ final class IRCStore: ObservableObject {
             Task { @MainActor in self?.handleSystemWake() }
         }
         startIdleMonitor()
-        if savedSession?.shouldConnect == true {
+        if savedSession?.shouldConnect == true, savedSession?.profileID == configuration.id {
             Task { @MainActor [weak self] in
                 await Task.yield()
-                self?.connect()
+                if self?.configuration.id == savedSession?.profileID, self?.intentionalDisconnect == false { self?.connect() }
             }
         }
     }
 
-    deinit {
+    isolated deinit {
+        if let cloudObserver { NotificationCenter.default.removeObserver(cloudObserver) }
         idleMonitorTask?.cancel()
         restoreSelectionTask?.cancel()
         if let sleepObserver { NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver) }
@@ -156,79 +174,96 @@ final class IRCStore: ObservableObject {
 
     var ignoredNicknames: [String] { ignoredNicks.sorted() }
 
-    func saveConfiguration() {
-        configuration.name = configuration.name.trimmingCharacters(in: .whitespacesAndNewlines)
-        if configuration.name.isEmpty { configuration.name = configuration.host }
-        if ![5, 10, 15, 30, 60].contains(configuration.autoAwayMinutes) {
-            configuration.autoAwayMinutes = 15
-        }
-        configuration.autoAwayMessage = configuration.autoAwayMessage.trimmingCharacters(in: .whitespacesAndNewlines)
-        if configuration.autoAwayMessage.isEmpty { configuration.autoAwayMessage = "Ikke ved Mac-en" }
-        configuration.partMessage = normalizedDisconnectMessage(configuration.partMessage, fallback: "Forlater kanalen")
-        configuration.quitMessage = normalizedDisconnectMessage(configuration.quitMessage, fallback: "MacRelay avsluttes")
-        if let index = profiles.firstIndex(where: { $0.id == configuration.id }) {
-            profiles[index] = configuration
-        } else {
-            profiles.append(configuration)
-        }
-        if let data = try? JSONEncoder().encode(profiles) {
-            UserDefaults.standard.set(data, forKey: profilesKey)
-            UserDefaults.standard.set(configuration.id.uuidString, forKey: selectedProfileKey)
-        }
-        KeychainStore.setIRCPassword(ircPassword, for: configuration.id)
-        KeychainStore.setPassword(nickServPassword, for: configuration.id)
-        publishProfilesToICloud()
-        mutateConversation(id: serverID) { $0.name = configuration.name }
+    private func loadCredentials() {
+        ircPassword = ""
+        nickServPassword = ""
+        credentialsEndpoint = nil
+        do {
+            if let saved = try KeychainStore.load(configuration) {
+                ircPassword = saved.irc
+                nickServPassword = saved.nick
+            } else if !(try KeychainStore.legacy(configuration.id)).isEmpty {
+                return
+            }
+            credentialsEndpoint = configuration.endpoint
+        } catch { credentialsEndpoint = nil }
+    }
 
+    private func validateLogin() -> Bool {
+        loadCredentials()
+        guard configuration.canConnect, credentialsEndpoint == configuration.endpoint,
+              ircPassword.isEmpty || IRCWire.valid("PASS \(ircPassword)", tls: configuration.useTLS),
+              nickServPassword.isEmpty || IRCWire.valid("PRIVMSG NickServ :IDENTIFY \(nickServPassword)", tls: configuration.useTLS),
+              configuration.useTLS || (ircPassword.isEmpty && nickServPassword.isEmpty) else {
+            appendStatus("Kontroller adresse, TLS, sertifikat og lagrede passord i serverinnstillingene før tilkobling.")
+            return false
+        }
+        return true
+    }
+
+    func apply(_ draft: ProfileDraft, deleting: Bool = false) throws {
+        let profile = deleting ? draft.original : draft.profile
+        let previous = draft.newProfile ? nil : draft.original
+        let switching = deleting || profile.id != configuration.id || profile.endpoint != configuration.endpoint
+        let updated = try ICloudProfileStore.update(profile, original: previous, local: profiles, removing: deleting) {
+            if !deleting { try draft.commit() }
+        }
+        if switching { disconnect() }
+        profiles = updated
+        configuration = deleting ? updated[0] : profile
+        loadCredentials()
+        persistProfiles()
+        UserDefaults.standard.set(configuration.id.uuidString, forKey: selectedProfileKey)
+        if switching { resetWorkspace() }
+        mutateConversation(id: serverID) { $0.name = configuration.name }
         if configuration.notifyOnMention {
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
         }
-        UserDefaults.standard.set(restorePreviousSession, forKey: Self.restoreSessionKey)
         updateAutoAwayState()
         saveSessionState()
+        if deleting {
+            try logManager.delete(profile.id)
+            UserDefaults.standard.removeObject(forKey: "MacRelay.ignoredNicks.v2." + profile.id.uuidString)
+        }
     }
 
-    func selectProfile(_ id: UUID) {
-        guard connectionState == .disconnected,
-              let profile = profiles.first(where: { $0.id == id }) else { return }
-        saveConfiguration()
-        configuration = profile
-        ircPassword = KeychainStore.ircPassword(for: id)
-        nickServPassword = KeychainStore.password(for: id)
-        UserDefaults.standard.set(id.uuidString, forKey: selectedProfileKey)
-        publishProfilesToICloud()
-        mutateConversation(id: serverID) { $0.name = profile.name }
-        saveSessionState()
+    private func persistProfiles() {
+        if let data = try? JSONEncoder().encode(profiles) { UserDefaults.standard.set(data, forKey: profilesKey) }
     }
 
-    func addProfile() {
-        guard connectionState == .disconnected else { return }
-        saveConfiguration()
-        var profile = ServerConfiguration()
-        profile.name = "Ny server"
-        profile.host = ""
-        profile.autoJoinChannels = ""
-        profiles.append(profile)
-        configuration = profile
-        ircPassword = ""
-        nickServPassword = ""
-        saveConfiguration()
+    private func resetWorkspace() {
+        clearRestoredSelection()
+        channelsToRestore.removeAll()
+        isConnectedViaZNC = false
+        currentNickname = ""
+        playbackBatches.removeAll()
+        enabledCapabilities.removeAll()
+        advertisedCapabilities.removeAll()
+        pendingManualJoinID = nil
+        incomingDCCOffer = nil
+        isManuallyAway = false
+        ignoredNicks = Set(UserDefaults.standard.stringArray(forKey: ignoredNicksKey) ?? [])
+        inputText = ""
+        joinChannelText = ""
+        whoisNickname = ""
+        recent.removeAll()
+        conversations.removeAll()
+        ensureConversation(id: serverID, name: configuration.name, kind: .server)
+        selectedConversationID = serverID
     }
 
-    private func publishProfilesToICloud() {
-        ICloudProfileStore.publish(profiles: profiles, selectedProfileID: configuration.id)
-    }
-
-    func deleteCurrentProfile() {
-        guard connectionState == .disconnected, profiles.count > 1 else { return }
-        let removedID = configuration.id
-        profiles.removeAll { $0.id == removedID }
-        KeychainStore.removeIRCPassword(for: removedID)
-        KeychainStore.removePassword(for: removedID)
-        configuration = profiles[0]
-        ircPassword = KeychainStore.ircPassword(for: configuration.id)
-        nickServPassword = KeychainStore.password(for: configuration.id)
-        saveConfiguration()
+    private func importProfilesFromICloud() {
+        guard connectionState == .disconnected, reconnectTask == nil, !showSettings else { return }
+        let merged = ICloudProfileStore.snapshot(local: profiles).profiles
+        guard !merged.isEmpty, merged != profiles else { return }
+        let next = merged.first { $0.id == configuration.id } ?? merged[0]
+        let switching = next.id != configuration.id || next.endpoint != configuration.endpoint
+        profiles = merged
+        configuration = next
+        persistProfiles()
+        loadCredentials()
+        if switching { resetWorkspace() }
+        mutateConversation(id: serverID) { $0.name = configuration.name }
     }
 
     func toggleConnection() {
@@ -260,7 +295,7 @@ final class IRCStore: ObservableObject {
     }
 
     func reconnect() {
-        channelsToRestore = Set(conversations.filter { $0.kind == .channel && $0.isJoined }.map(\.name))
+        channelsToRestore.formUnion(conversations.filter { $0.kind == .channel && $0.isJoined }.map(\.name))
         reconnectTask?.cancel()
         reconnectTask = nil
         connection.disconnect(reason: "manuell reconnect")
@@ -275,12 +310,13 @@ final class IRCStore: ObservableObject {
 
     private func startConnection(isReconnect: Bool) {
         guard connectionState == .disconnected, !configuration.host.isEmpty else { return }
-        saveConfiguration()
+        guard validateLogin() else { return }
         intentionalDisconnect = false
         isReconnectInProgress = isReconnect
         currentNickname = configuration.nickname
         connectionState = .connecting
         hasSentRegistration = false
+        channelModes = ChannelModes()
         advertisedCapabilities.removeAll()
         enabledCapabilities.removeAll()
         playbackBatches.removeAll()
@@ -292,7 +328,7 @@ final class IRCStore: ObservableObject {
             host: configuration.host,
             port: configuration.port,
             useTLS: configuration.useTLS,
-            allowUntrustedCertificate: configuration.allowUntrustedCertificate
+            fingerprint: configuration.certificateSHA256.isEmpty ? nil : configuration.certificateSHA256
         )
     }
 
@@ -365,6 +401,7 @@ final class IRCStore: ObservableObject {
                 $0.caseInsensitiveCompare(conversation.name) != .orderedSame
             })
         }
+        recent[id] = nil
         conversations.removeAll { $0.id == id }
         if selectedConversationID == id { selectedConversationID = serverID }
         saveSessionState()
@@ -407,7 +444,7 @@ final class IRCStore: ObservableObject {
     }
 
     func openLog(for conversation: Conversation) {
-        logManager.reveal(serverName: configuration.name, conversationName: conversation.name)
+        logManager.reveal(serverName: configuration.id.uuidString, conversationName: conversation.name)
     }
 
     func openLogsFolder() {
@@ -463,8 +500,8 @@ final class IRCStore: ObservableObject {
             whois(String(nickname))
         case "me":
             guard let target = selectedConversation, target.kind != .server, !argument.isEmpty else { return }
-            sendRaw("PRIVMSG \(target.name) :\u{1}ACTION \(argument)\u{1}")
-            if !enabledCapabilities.contains("echo-message") {
+            guard sendRaw("PRIVMSG \(target.name) :\u{1}ACTION \(argument)\u{1}") else { return }
+            if !IRCWire.isService(target.name), !enabledCapabilities.contains("echo-message") {
                 appendMessage(to: target.id, ChatMessage(sender: currentNickname, text: argument, kind: .action, isOwn: true))
             }
         case "nick":
@@ -520,6 +557,7 @@ final class IRCStore: ObservableObject {
             isAutoAway = false
             isStartAway = false
             reconnectTask?.cancel()
+            reconnectTask = nil
             sendRaw("QUIT :\(argument.isEmpty ? configuration.quitMessage : argument)")
             connection.disconnect(reason: "/quit")
             connectionState = .disconnected
@@ -531,10 +569,11 @@ final class IRCStore: ObservableObject {
         case "clear":
             if let id = selectedConversationID { mutateConversation(id: id) { $0.messages.removeAll() } }
         case "server":
-            if !argument.isEmpty {
-                configuration.host = argument
-                reconnect()
-            }
+            guard !argument.isEmpty else { return }
+            if argument.lowercased() == configuration.host.lowercased() { reconnect(); return }
+            // Never transfer credentials, channels or a trust exception to a new host.
+            pendingServerHost = argument
+            showSettings = true
         case "help":
             appendStatus("Kommandoer: /join, /part, /msg, /query, /whois, /me, /nick, /topic, /kick, /mode, /ignore, /unignore, /notice, /raw, /clear og /quit")
         default:
@@ -557,39 +596,40 @@ final class IRCStore: ObservableObject {
     private func sendMessage(_ text: String, to target: String) {
         let id = conversationID(for: target)
         ensureConversation(id: id, name: target, kind: isChannel(target) ? .channel : .query)
-        sendRaw("PRIVMSG \(target) :\(text)")
-        if !enabledCapabilities.contains("echo-message") {
+        guard sendRaw("PRIVMSG \(target) :\(text)") else { return }
+        if !IRCWire.isService(target), !enabledCapabilities.contains("echo-message") {
             appendMessage(to: id, ChatMessage(sender: currentNickname, text: text, isOwn: true))
         }
     }
 
-    private func sendRaw(_ line: String) {
+    @discardableResult
+    private func sendRaw(_ line: String) -> Bool {
         guard connectionState != .disconnected else {
             appendStatus("Kan ikke sende kommandoen mens klienten er frakoblet.", kind: .error)
-            return
+            return false
         }
-        connection.send(line)
+        return connection.send(line)
     }
 
     private func handle(connectionState state: NWConnection.State) {
         switch state {
         case .ready:
-            guard !hasSentRegistration else {
-                #if DEBUG
-                print("[MacRelay IRC] STATE ready gjentatt; registrering sendes ikke på nytt")
-                #endif
-                return
-            }
+            guard !hasSentRegistration else { return }
             hasSentRegistration = true
             connectionState = .connecting
             appendStatus("Nettverkstilkoblingen er opprettet. Registrerer kallenavn …")
-            if !ircPassword.isEmpty {
+            if configuration.useTLS, credentialsEndpoint == configuration.endpoint, !ircPassword.isEmpty {
                 sendRaw("PASS \(ircPassword)")
             }
             sendRaw("CAP LS 302")
             sendRaw("NICK \(configuration.nickname)")
             sendRaw("USER \(configuration.username) 0 * :\(configuration.realName)")
         case .failed(let error):
+            if case .tls = error {
+                disconnect()
+                appendStatus("TLS-kontroll feilet. Bekreft sertifikatet med serveransvarlig.")
+                return
+            }
             handleUnexpectedDisconnect(connectionErrorMessage(error, waiting: false))
         case .cancelled:
             if !intentionalDisconnect && connectionState != .disconnected {
@@ -605,6 +645,7 @@ final class IRCStore: ObservableObject {
     private func handleUnexpectedDisconnect(_ message: String) {
         guard !intentionalDisconnect else { return }
         if connectionState == .disconnected, reconnectTask != nil { return }
+        connection.disconnect()
         channelsToRestore.formUnion(conversations.filter { $0.kind == .channel && $0.isJoined }.map(\.name))
         connectionState = .disconnected
         isAutoAway = false
@@ -632,7 +673,7 @@ final class IRCStore: ObservableObject {
 
     private func connectionErrorMessage(_ error: NWError, waiting: Bool) -> String {
         if case .tls = error, configuration.useTLS, !configuration.allowUntrustedCertificate {
-            return "TLS-sertifikatet ble avvist. Kontroller serveren og aktiver «Tillat selvsignert sertifikat» bare hvis du stoler på den."
+            return "TLS-sertifikatet ble avvist."
         }
         let prefix = waiting ? "Venter på nettverket" : "Tilkoblingen feilet"
         return "\(prefix): \(error.localizedDescription)"
@@ -645,6 +686,7 @@ final class IRCStore: ObservableObject {
         switch message.command {
         case "PING":
             if let token = message.parameters.last { sendRaw("PONG :\(token)") }
+        case "005": channelModes.configure(message.parameters)
         case "CAP":
             handleCapabilities(message)
         case "BATCH":
@@ -662,14 +704,13 @@ final class IRCStore: ObservableObject {
             appendStatus(isConnectedViaZNC
                 ? "Tilkoblet via ZNC som \(currentNickname)."
                 : "Tilkoblet som \(currentNickname).")
-            if !nickServPassword.isEmpty {
+            if configuration.useTLS, credentialsEndpoint == configuration.endpoint, !nickServPassword.isEmpty {
                 sendRaw("PRIVMSG NickServ :IDENTIFY \(nickServPassword)")
                 appendStatus("Sendte identifisering til NickServ.")
             }
             let channels = Set(configuration.channels).union(channelsToRestore)
             if completedReconnect { appendReconnectSeparators(for: channels) }
             channels.forEach { sendRaw("JOIN \($0)") }
-            channelsToRestore.removeAll()
             updateAutoAwayState()
             if restoredSelectionID != nil {
                 pendingRestoredChannelIDs = Set(channels.map { conversationID(for: $0) })
@@ -730,6 +771,7 @@ final class IRCStore: ObservableObject {
         let sender = message.nickname ?? "?"
         guard !isIgnored(sender) else { return }
         let target = message.parameters[0]
+        guard !IRCWire.isService(target) else { return }
         var text = message.parameters[1]
 
         if text.hasPrefix("\u{1}DCC SEND "), let offer = parseDCCOffer(text, sender: sender) {
@@ -756,10 +798,10 @@ final class IRCStore: ObservableObject {
             text: text,
             kind: isAction ? .action : .normal,
             isOwn: isOwn,
-            isMention: mention
+            isMention: mention,
+            messageID: message.tags["msgid"]
         ), deduplicateServerTime: serverTimestamp != nil,
-           isPlayback: playback != nil,
-           playbackHistoryCount: playback?.historyCount)
+           isPlayback: playback != nil)
         if isNewConversation { saveSessionState() }
     }
 
@@ -768,6 +810,7 @@ final class IRCStore: ObservableObject {
         guard !isIgnored(sender) else { return }
         let text = message.parameters.last ?? ""
         let target = message.parameters.first ?? ""
+        guard !IRCWire.isService(target) else { return }
         let id = target.caseInsensitiveCompare(currentNickname) == .orderedSame ? conversationID(for: sender) : serverID
         let isNewQuery = id != serverID && !conversations.contains(where: { $0.id == id })
         if id != serverID { ensureConversation(id: id, name: sender, kind: .query) }
@@ -776,8 +819,8 @@ final class IRCStore: ObservableObject {
             timestamp: serverTimestamp ?? Date(),
             sender: sender,
             text: text,
-            kind: .notice
-        ), deduplicateServerTime: serverTimestamp != nil)
+            kind: .notice, messageID: message.tags["msgid"]
+        ), deduplicateServerTime: serverTimestamp != nil, isPlayback: message.tags["batch"].flatMap { playbackBatches[$0] } != nil)
         if isNewQuery { saveSessionState() }
     }
 
@@ -855,16 +898,12 @@ final class IRCStore: ObservableObject {
                     conversation.messages.removeLast()
                 }
             }
-            let historyCount = conversations.first(where: { $0.id == conversationID })?.messages.count ?? 0
-            playbackBatches[batchID] = (conversationID, separatorText, historyCount)
+            playbackBatches[batchID] = (conversationID, separatorText)
         } else if batchToken.hasPrefix("-") {
             let batchID = String(batchToken.dropFirst())
             guard let playback = playbackBatches.removeValue(forKey: batchID) else { return }
             mutateConversation(id: playback.conversationID) { conversation in
-                conversation.messages = conversation.messages.enumerated().sorted {
-                    if $0.element.timestamp == $1.element.timestamp { return $0.offset < $1.offset }
-                    return $0.element.timestamp < $1.element.timestamp
-                }.map(\.element)
+                conversation.messages.sort { $0.timestamp < $1.timestamp }
                 conversation.messages.append(ChatMessage(text: playback.separatorText, kind: .event))
             }
         }
@@ -881,6 +920,7 @@ final class IRCStore: ObservableObject {
         ensureConversation(id: id, name: channel, kind: .channel)
         if nick.caseInsensitiveCompare(currentNickname) == .orderedSame {
             mutateConversation(id: id) { $0.isJoined = true }
+            channelsToRestore = channelsToRestore.filter { $0.caseInsensitiveCompare(channel) != .orderedSame }
             if pendingManualJoinID == id {
                 pendingManualJoinID = nil
                 selectConversation(id)
@@ -907,6 +947,7 @@ final class IRCStore: ObservableObject {
             })
             pendingRestoredChannelIDs.remove(id)
             if restoredSelectionID == id { clearRestoredSelection() }
+            recent[id] = nil
             conversations.removeAll { $0.id == id }
             if selectedConversationID == id { selectedConversationID = serverID }
             saveSessionState()
@@ -944,10 +985,13 @@ final class IRCStore: ObservableObject {
             return IRCUser(nickname: value, prefix: nil)
         }
         mutateConversation(id: id) { conversation in
+            var positions = [String: Int]()
+            for (index, user) in conversation.users.enumerated() { positions[user.id] = index }
             for user in users {
-                if let index = conversation.users.firstIndex(where: { $0.nickname.caseInsensitiveCompare(user.nickname) == .orderedSame }) {
+                if let index = positions[user.id] {
                     if conversation.users[index].prefix == nil { conversation.users[index] = user }
                 } else {
+                    positions[user.id] = conversation.users.count
                     conversation.users.append(user)
                 }
             }
@@ -979,18 +1023,13 @@ final class IRCStore: ObservableObject {
             return
         }
 
-        var adding = true
-        var argumentIndex = 0
-        for character in mode {
-            if character == "+" { adding = true; continue }
-            if character == "-" { adding = false; continue }
-            guard "ovhqa".contains(character), argumentIndex < arguments.count else { continue }
-            let nickname = arguments[argumentIndex]
-            argumentIndex += 1
-            updatePrefix(for: nickname, in: conversationID(for: target), mode: character, adding: adding)
+        mutateConversation(id: conversationID(for: target)) { conversation in
+            channelModes.apply(mode, arguments: arguments, to: &conversation.users)
+            conversation.users.sort(by: userSort)
         }
         let setter = message.nickname ?? "serveren"
-        appendEvent("\(setter) satte modus \(mode) \(arguments.joined(separator: " ")).", to: conversationID(for: target))
+        let detail = mode.contains("k") ? "" : " " + arguments.joined(separator: " ")
+        appendEvent("\(setter) satte modus \(mode)\(detail).", to: conversationID(for: target))
     }
 
     private func handleTopic(_ message: IRCMessage) {
@@ -1025,9 +1064,9 @@ final class IRCStore: ObservableObject {
     private func ensureConversation(id: String, name: String, kind: ConversationKind) {
         guard !conversations.contains(where: { $0.id == id }) else { return }
         var conversation = Conversation(id: id, name: name, kind: kind)
-        if kind == .channel {
+        if kind == .channel, configuration.loggingEnabled {
             let history = logManager.recentMessages(
-                serverName: configuration.name,
+                serverName: configuration.id.uuidString,
                 conversationName: name
             ).filter { !isRedundantChannelStatus($0) }
             if !history.isEmpty {
@@ -1076,29 +1115,18 @@ final class IRCStore: ObservableObject {
         to id: String,
         _ message: ChatMessage,
         deduplicateServerTime: Bool = false,
-        isPlayback: Bool = false,
-        playbackHistoryCount: Int? = nil
+        isPlayback: Bool = false
     ) {
         guard let index = conversations.firstIndex(where: { $0.id == id }) else { return }
-        if deduplicateServerTime,
-           let duplicateIndex = duplicateServerTimeMessageIndex(
-               message,
-               in: conversations[index],
-               playbackHistoryCount: playbackHistoryCount
-           ) {
-            let existing = conversations[index].messages[duplicateIndex]
-            if isPlayback, abs(existing.timestamp.timeIntervalSince(message.timestamp)) >= 1.0 {
-                conversations[index].messages[duplicateIndex] = message
-            }
-            return
-        }
+        if deduplicateServerTime || message.messageID != nil,
+           !recent[id, default: MessageWindow()].insert(message, existing: conversations[index].messages) { return }
         conversations[index].messages.append(message)
         if conversations[index].messages.count > 2_000 { conversations[index].messages.removeFirst(200) }
         if !isPlayback, selectedConversationID != id, !message.isOwn {
             conversations[index].unreadCount += 1
             if message.isMention { conversations[index].mentionCount += 1 }
         }
-        log(message, conversationName: conversations[index].name)
+        if conversations[index].kind != .server { log(message, conversationName: conversations[index].name) }
 
         if !isPlayback, message.isMention, configuration.notifyOnMention, selectedConversationID != id {
             let content = UNMutableNotificationContent()
@@ -1118,66 +1146,11 @@ final class IRCStore: ObservableObject {
         }
     }
 
-    private func duplicateServerTimeMessageIndex(
-        _ message: ChatMessage,
-        in conversation: Conversation,
-        playbackHistoryCount: Int?
-    ) -> Int? {
-        func matches(_ existing: ChatMessage, tolerance: TimeInterval) -> Bool {
-            let sameSender: Bool
-            switch (existing.sender, message.sender) {
-            case let (lhs?, rhs?):
-                sameSender = lhs.caseInsensitiveCompare(rhs) == .orderedSame
-            case (nil, nil):
-                sameSender = true
-            default:
-                sameSender = false
-            }
-            return sameSender
-                && existing.text == message.text
-                && existing.kind == message.kind
-                && abs(existing.timestamp.timeIntervalSince(message.timestamp)) < tolerance
-        }
-
-        func matchesLegacyLogTimestamp(_ existing: ChatMessage) -> Bool {
-            let calendar = Calendar.current
-            let existingTime = calendar.dateComponents([.hour, .minute, .second], from: existing.timestamp)
-            let messageTime = calendar.dateComponents([.hour, .minute, .second], from: message.timestamp)
-            return existing.sender?.caseInsensitiveCompare(message.sender ?? "") == .orderedSame
-                && existing.text == message.text
-                && existing.kind == message.kind
-                && existingTime.hour == messageTime.hour
-                && existingTime.minute == messageTime.minute
-                && existingTime.second == messageTime.second
-        }
-
-        if let index = conversation.messages.indices.suffix(300).first(where: {
-            matches(conversation.messages[$0], tolerance: 0.001)
-        }) {
-            return index
-        }
-
-        if let playbackHistoryCount {
-            let upperBound = min(playbackHistoryCount, conversation.messages.count)
-            if let index = conversation.messages.indices[..<upperBound].suffix(300).first(where: {
-                matchesLegacyLogTimestamp(conversation.messages[$0])
-            }) {
-                return index
-            }
-        }
-
-        guard let separatorIndex = conversation.messages.firstIndex(where: {
-            $0.sender == nil && $0.text == "──── Ny økt ────"
-        }) else { return nil }
-        return conversation.messages.indices[..<separatorIndex].suffix(300).first {
-            matches(conversation.messages[$0], tolerance: 1.0)
-                || matchesLegacyLogTimestamp(conversation.messages[$0])
-        }
-    }
-
     private func log(_ message: ChatMessage, conversationName: String) {
         guard configuration.loggingEnabled else { return }
-        logManager.append(message, serverName: configuration.name, conversationName: conversationName)
+        logManager.append(message, serverName: configuration.id.uuidString, conversationName: conversationName) { [weak self] in
+            Task { @MainActor in self?.storageWarning = "Kunne ikke skrive til lokal logg." }
+        }
     }
 
     private func addUser(_ user: IRCUser, to id: String) {
@@ -1200,17 +1173,6 @@ final class IRCStore: ObservableObject {
                 conversations[index].messages.append(event)
                 log(event, conversationName: conversations[index].name)
             }
-        }
-    }
-
-    private func updatePrefix(for nickname: String, in id: String, mode: Character, adding: Bool) {
-        let prefixMap: [Character: Character] = ["q": "~", "a": "&", "o": "@", "h": "%", "v": "+"]
-        guard let prefix = prefixMap[mode] else { return }
-        mutateConversation(id: id) { conversation in
-            guard let index = conversation.users.firstIndex(where: { $0.nickname.caseInsensitiveCompare(nickname) == .orderedSame }) else { return }
-            let current = conversation.users[index]
-            conversation.users[index] = IRCUser(nickname: current.nickname, prefix: adding ? prefix : (current.prefix == prefix ? nil : current.prefix))
-            conversation.users.sort(by: userSort)
         }
     }
 
@@ -1261,6 +1223,7 @@ final class IRCStore: ObservableObject {
 
     func prepareForTermination() {
         saveSessionState()
+        logManager.flush()
     }
 
     private func normalizedDisconnectMessage(_ message: String, fallback: String) -> String {

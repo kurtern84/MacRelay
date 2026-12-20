@@ -36,6 +36,7 @@ public struct ChatMessage: Identifiable, Codable, Sendable {
     public let kind: MessageKind
     public let isOwn: Bool
     public let isMention: Bool
+    public let messageID: String?
 
     public init(
         id: UUID = UUID(),
@@ -44,7 +45,8 @@ public struct ChatMessage: Identifiable, Codable, Sendable {
         text: String,
         kind: MessageKind = .normal,
         isOwn: Bool = false,
-        isMention: Bool = false
+        isMention: Bool = false,
+        messageID: String? = nil
     ) {
         self.id = id
         self.timestamp = timestamp
@@ -53,6 +55,7 @@ public struct ChatMessage: Identifiable, Codable, Sendable {
         self.kind = kind
         self.isOwn = isOwn
         self.isMention = isMention
+        self.messageID = messageID
     }
 }
 
@@ -114,7 +117,23 @@ public struct ServerConfiguration: Codable, Equatable, Identifiable, Sendable {
     public var username = "macrelay"
     public var realName = "MacRelay for macOS"
     public var autoJoinChannels = "#macrelay"
+    // Decode old exceptions as a request for explicit pin confirmation.
     public var allowUntrustedCertificate = false
+    public var certificateSHA256 = ""
+    public func sameDestination(as other: Self) -> Bool {
+        host.lowercased() == other.host.lowercased() && port == other.port && useTLS == other.useTLS
+    }
+    public var endpoint: String {
+        "\(host.lowercased())|\(port)|\(useTLS)|\(certificateSHA256)"
+    }
+    public static func validPin(_ value: String) -> Bool {
+        value.utf8.count == 64 && value.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+    public var canConnect: Bool {
+        !host.isEmpty && !host.contains(where: { $0.isWhitespace || $0 == "|" || $0 == "\0" })
+            && (1...65535).contains(port) && !allowUntrustedCertificate
+            && (certificateSHA256.isEmpty || (useTLS && Self.validPin(certificateSHA256)))
+    }
     public var loggingEnabled = true
     public var notifyOnMention = false
     public var playNotificationSounds = true
@@ -127,7 +146,7 @@ public struct ServerConfiguration: Codable, Equatable, Identifiable, Sendable {
 
     private enum CodingKeys: String, CodingKey {
         case id, name, host, port, useTLS, nickname, alternateNickname
-        case username, realName, autoJoinChannels, allowUntrustedCertificate
+        case username, realName, autoJoinChannels, allowUntrustedCertificate, certificateSHA256
         case loggingEnabled, notifyOnMention, playNotificationSounds
         case autoAwayEnabled, startAwayOnConnect, autoAwayMinutes, autoAwayMessage
         case partMessage, quitMessage
@@ -148,6 +167,7 @@ public struct ServerConfiguration: Codable, Equatable, Identifiable, Sendable {
         realName = try values.decodeIfPresent(String.self, forKey: .realName) ?? "MacRelay for macOS"
         autoJoinChannels = try values.decodeIfPresent(String.self, forKey: .autoJoinChannels) ?? "#macrelay"
         allowUntrustedCertificate = try values.decodeIfPresent(Bool.self, forKey: .allowUntrustedCertificate) ?? false
+        certificateSHA256 = try values.decodeIfPresent(String.self, forKey: .certificateSHA256) ?? ""
         loggingEnabled = try values.decodeIfPresent(Bool.self, forKey: .loggingEnabled) ?? true
         notifyOnMention = try values.decodeIfPresent(Bool.self, forKey: .notifyOnMention) ?? false
         playNotificationSounds = try values.decodeIfPresent(Bool.self, forKey: .playNotificationSounds) ?? true
@@ -203,16 +223,33 @@ public struct IRCMessage: Sendable {
         return String(prefix.split(separator: "!", maxSplits: 1).first ?? Substring(prefix))
     }
 
+    private static let dates = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     public var serverTimestamp: Date? {
         guard let value = tags["time"] else { return nil }
-        let fractionalFormatter = ISO8601DateFormatter()
-        fractionalFormatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        if let date = fractionalFormatter.date(from: value) { return date }
-        return ISO8601DateFormatter().date(from: value)
+        return (try? Self.dates.parse(value)) ?? (try? Date.ISO8601FormatStyle().parse(value))
+    }
+
+    private static func unescape(_ value: Substring) -> String {
+        var escaped = false
+        var result = ""
+        for c in value {
+            if escaped {
+                switch c {
+                case ":": result.append(";")
+                case "s": result.append(" ")
+                case "r": result.append("\r")
+                case "n": result.append("\n")
+                default: result.append(c)
+                }
+                escaped = false
+            } else if c == "\\" { escaped = true }
+            else { result.append(c) }
+        }
+        return result
     }
 
     public static func parse(_ rawLine: String) -> IRCMessage? {
-        var line = rawLine
+        var line = String(rawLine.drop(while: { $0 == " " }))
         var tags: [String: String] = [:]
         var prefix: String?
 
@@ -220,19 +257,19 @@ public struct IRCMessage: Sendable {
             let tagText = line[line.index(after: line.startIndex)..<space]
             for tag in tagText.split(separator: ";") {
                 let pair = tag.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
-                tags[String(pair[0])] = pair.count > 1 ? String(pair[1]) : ""
+                tags[String(pair[0])] = pair.count > 1 ? unescape(pair[1]) : ""
             }
-            line = String(line[line.index(after: space)...])
+            line = String(line[line.index(after: space)...].drop(while: { $0 == " " }))
         }
         if line.hasPrefix(":"), let space = line.firstIndex(of: " ") {
             prefix = String(line[line.index(after: line.startIndex)..<space])
-            line = String(line[line.index(after: space)...])
+            line = String(line[line.index(after: space)...].drop(while: { $0 == " " }))
         }
 
         let command: String
         if let space = line.firstIndex(of: " ") {
             command = String(line[..<space]).uppercased()
-            line = String(line[line.index(after: space)...])
+            line = String(line[line.index(after: space)...].drop(while: { $0 == " " }))
         } else {
             command = line.uppercased()
             line = ""
@@ -246,7 +283,7 @@ public struct IRCMessage: Sendable {
             }
             if let space = line.firstIndex(of: " ") {
                 parameters.append(String(line[..<space]))
-                line = String(line[line.index(after: space)...])
+                line = String(line[line.index(after: space)...].drop(while: { $0 == " " }))
                 while line.first == " " { line.removeFirst() }
             } else {
                 parameters.append(line)
